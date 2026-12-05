@@ -97,6 +97,26 @@ function writeLocalDb(data: DatabaseSchema): void {
 
 // --- Public Database API ---
 
+/**
+ * The neon() fetch-based driver returns jsonb columns as JSON strings,
+ * while some drivers parse them. Accept both, plus row-shape validation.
+ */
+function asIncident(value: unknown): TriageIncident | null {
+  let v: unknown = value;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return null;
+    }
+  }
+  if (v === null || typeof v !== "object") return null;
+  const inc = v as Partial<TriageIncident>;
+  return typeof inc.id === "string" && typeof inc.urgency === "string"
+    ? (v as TriageIncident)
+    : null;
+}
+
 export async function insertRawMessages(
   maskedMessages: string[]
 ): Promise<RawCitizenMessage[]> {
@@ -111,12 +131,20 @@ export async function insertRawMessages(
   if (isNeonConfigured()) {
     await ensureNeonSchema();
     const sql = getSql();
-    for (const row of inserted) {
-      await sql`
-        INSERT INTO raw_messages (id, masked_message, processed, created_at)
-        VALUES (${row.id}, ${row.masked_message}, ${row.processed}, ${row.created_at})
-      `;
-    }
+    const rowsJson = JSON.stringify(
+      inserted.map((r) => ({
+        id: r.id,
+        masked_message: r.masked_message,
+        processed: r.processed,
+        created_at: r.created_at,
+      }))
+    );
+    await sql`
+      INSERT INTO raw_messages (id, masked_message, processed, created_at)
+      SELECT r.id, r.masked_message, r.processed, r.created_at
+      FROM jsonb_to_recordset(${rowsJson}::jsonb)
+        AS r(id text, masked_message text, processed boolean, created_at timestamptz)
+    `;
     return inserted;
   }
 
@@ -154,13 +182,11 @@ export async function markMessagesProcessed(ids: string[]): Promise<void> {
   if (isNeonConfigured()) {
     await ensureNeonSchema();
     const sql = getSql();
-    for (const id of ids) {
-      await sql`
-        UPDATE raw_messages
-        SET processed = TRUE
-        WHERE id = ${id}
-      `;
-    }
+    await sql`
+      UPDATE raw_messages
+      SET processed = TRUE
+      WHERE id = ANY(${ids}::text[])
+    `;
     return;
   }
 
@@ -181,7 +207,10 @@ export async function getAllIncidents(): Promise<TriageIncident[]> {
       FROM incidents
       ORDER BY updated_at DESC
     `;
-    return rows.map((r) => r.data as TriageIncident);
+    return rows.flatMap((r) => {
+      const inc = asIncident(r.data);
+      return inc ? [inc] : [];
+    });
   }
 
   return readLocalDb().incidents;
@@ -191,19 +220,28 @@ export async function saveAllIncidents(incidents: TriageIncident[]): Promise<voi
   if (isNeonConfigured()) {
     await ensureNeonSchema();
     const sql = getSql();
-    for (const inc of incidents) {
-      const jsonStr = JSON.stringify(inc);
-      await sql`
-        INSERT INTO incidents (id, urgency, status, location, data, updated_at)
-        VALUES (${inc.id}, ${inc.urgency}, ${inc.status}, ${inc.location}, ${jsonStr}::jsonb, ${inc.updated_at})
-        ON CONFLICT (id) DO UPDATE SET
-          urgency = EXCLUDED.urgency,
-          status = EXCLUDED.status,
-          location = EXCLUDED.location,
-          data = EXCLUDED.data,
-          updated_at = EXCLUDED.updated_at
-      `;
-    }
+    const rowsJson = JSON.stringify(
+      incidents.map((inc) => ({
+        id: inc.id,
+        urgency: inc.urgency,
+        status: inc.status,
+        location: inc.location,
+        data: JSON.stringify(inc),
+        updated_at: inc.updated_at,
+      }))
+    );
+    await sql`
+      INSERT INTO incidents (id, urgency, status, location, data, updated_at)
+      SELECT r.id, r.urgency, r.status, r.location, r.data, r.updated_at
+      FROM jsonb_to_recordset(${rowsJson}::jsonb)
+        AS r(id text, urgency text, status text, location text, data jsonb, updated_at timestamptz)
+      ON CONFLICT (id) DO UPDATE SET
+        urgency = EXCLUDED.urgency,
+        status = EXCLUDED.status,
+        location = EXCLUDED.location,
+        data = EXCLUDED.data,
+        updated_at = EXCLUDED.updated_at
+    `;
     return;
   }
 
@@ -222,9 +260,8 @@ export async function updateIncidentById(
     const rows = await sql`
       SELECT data FROM incidents WHERE id = ${id} LIMIT 1
     `;
-    if (rows.length === 0) return null;
-
-    const current = rows[0].data as TriageIncident;
+    const current = rows.length > 0 ? asIncident(rows[0].data) : null;
+    if (current === null) return null;
     const updated: TriageIncident = {
       ...current,
       ...updates,

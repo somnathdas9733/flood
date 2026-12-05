@@ -34,26 +34,45 @@ export default function ControlRoomDashboard() {
 
   const [queue, setQueue] = useState<TriageIncident[]>([]);
 
-  const fetchIncidentsFromDb = useCallback(async () => {
-    try {
-      const res = await fetch("/api/incidents", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = (await res.json()) as { incidents: TriageIncident[] };
-      if (Array.isArray(data.incidents)) {
-        setQueue(sortQueueByUrgency(data.incidents));
+  useEffect(() => {
+    let cancelled = false;
+
+    async function pollIncidents() {
+      try {
+        const res = await fetch("/api/incidents", { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { incidents?: TriageIncident[] };
+        if (Array.isArray(data.incidents)) {
+          setQueue(sortQueueByUrgency(data.incidents));
+        }
+      } catch {
+        // Ignore transient polling errors
       }
-    } catch {
-      // Ignore transient polling errors
     }
+
+    void pollIncidents();
+    const pollTimer = setInterval(() => {
+      void pollIncidents();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+    };
   }, []);
 
-  useEffect(() => {
-    void fetchIncidentsFromDb();
-    const pollTimer = setInterval(() => {
-      void fetchIncidentsFromDb();
-    }, 3000);
-    return () => clearInterval(pollTimer);
-  }, [fetchIncidentsFromDb]);
+  const patchIncidentOnServer = useCallback(
+    async (id: string, updates: Record<string, unknown>) => {
+      const res = await fetch(`/api/incidents/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updates),
+      });
+      if (!res.ok) {
+        throw new Error(`PATCH /api/incidents/${id} failed (${res.status})`);
+      }
+    },
+    []
+  );
 
   const [activeTab, setActiveTab] = useState<FilterTab>("all");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -74,7 +93,7 @@ export default function ControlRoomDashboard() {
         throw new Error(`Triage API returned ${res.status}`);
       }
       const data = (await res.json()) as TriageResponseBody;
-      setQueue(data.incidents);
+      setQueue(sortQueueByUrgency(data.incidents));
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : "Failed to process messages"
@@ -84,50 +103,53 @@ export default function ControlRoomDashboard() {
     }
   }, []);
 
-  const handleConfirm = async (id: string) => {
-    setQueue((prev) =>
-      sortQueueByUrgency(
-        prev.map((inc) =>
-          inc.id === id
-            ? {
-                ...inc,
-                status: "confirmed",
-                needs_human_verification: false,
-                updated_at: new Date().toISOString(),
-              }
-            : inc
+  const replaceIncidentInQueue = useCallback(
+    (id: string, next: TriageIncident | null) => {
+      setQueue((prev) =>
+        sortQueueByUrgency(
+          next === null
+            ? prev.filter((inc) => inc.id !== id)
+            : prev.map((inc) => (inc.id === id ? next : inc))
         )
-      )
-    );
-    await fetch(`/api/incidents/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      );
+    },
+    []
+  );
+
+  const handleConfirm = async (id: string) => {
+    const target = queue.find((inc) => inc.id === id);
+    if (!target) return;
+    replaceIncidentInQueue(id, {
+      ...target,
+      status: "confirmed",
+      needs_human_verification: false,
+      updated_at: new Date().toISOString(),
+    });
+    try {
+      await patchIncidentOnServer(id, {
         status: "confirmed",
         needs_human_verification: false,
-      }),
-    });
+      });
+    } catch (err) {
+      console.error(err);
+      replaceIncidentInQueue(id, target);
+    }
   };
 
   const handleReject = async (id: string) => {
-    setQueue((prev) =>
-      sortQueueByUrgency(
-        prev.map((inc) =>
-          inc.id === id
-            ? {
-                ...inc,
-                status: "rejected",
-                updated_at: new Date().toISOString(),
-              }
-            : inc
-        )
-      )
-    );
-    await fetch(`/api/incidents/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "rejected" }),
+    const target = queue.find((inc) => inc.id === id);
+    if (!target) return;
+    replaceIncidentInQueue(id, {
+      ...target,
+      status: "rejected",
+      updated_at: new Date().toISOString(),
     });
+    try {
+      await patchIncidentOnServer(id, { status: "rejected" });
+    } catch (err) {
+      console.error(err);
+      replaceIncidentInQueue(id, target);
+    }
   };
 
   const handleSaveEdit = async (
@@ -140,32 +162,27 @@ export default function ControlRoomDashboard() {
     >
   ) => {
     const target = queue.find((inc) => inc.id === id);
+    if (!target) return;
     const nextLocation =
-      updates.location !== undefined ? updates.location : target?.location ?? null;
+      updates.location !== undefined ? updates.location : target.location;
     const needsVerification =
-      nextLocation === null || (target ? target.confidence < 0.7 : false);
+      nextLocation === null || target.confidence < 0.7;
 
-    setQueue((prev) =>
-      sortQueueByUrgency(
-        prev.map((inc) => {
-          if (inc.id !== id) return inc;
-          return {
-            ...inc,
-            ...updates,
-            needs_human_verification: needsVerification,
-            updated_at: new Date().toISOString(),
-          };
-        })
-      )
-    );
-    await fetch(`/api/incidents/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    replaceIncidentInQueue(id, {
+      ...target,
+      ...updates,
+      needs_human_verification: needsVerification,
+      updated_at: new Date().toISOString(),
+    });
+    try {
+      await patchIncidentOnServer(id, {
         ...updates,
         needs_human_verification: needsVerification,
-      }),
-    });
+      });
+    } catch (err) {
+      console.error(err);
+      replaceIncidentInQueue(id, target);
+    }
   };
 
   const counts = useMemo(() => {
@@ -290,8 +307,16 @@ export default function ControlRoomDashboard() {
             isProcessing={isProcessing}
             onSubmitMessages={submitMessages}
             onClearQueue={async () => {
-              setQueue([]);
-              await fetch("/api/incidents", { method: "DELETE" });
+              try {
+                const res = await fetch("/api/incidents", { method: "DELETE" });
+                if (!res.ok) {
+                  throw new Error(`DELETE /api/incidents failed (${res.status})`);
+                }
+                setQueue([]);
+              } catch (err) {
+                console.error(err);
+                setErrorBanner("Failed to clear the queue. Please retry.");
+              }
             }}
           />
         </div>

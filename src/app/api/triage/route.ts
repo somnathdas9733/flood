@@ -8,18 +8,36 @@ import {
   markMessagesProcessed,
   saveAllIncidents,
 } from "@/lib/db/store";
-import { TriageRequestBody } from "@/lib/triage/types";
 
 export async function POST(request: Request) {
   try {
-    const body = (await request.json()) as TriageRequestBody;
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Request body must be valid JSON." },
+        { status: 400 }
+      );
+    }
+    if (typeof body !== "object" || body === null) {
+      return NextResponse.json(
+        { error: "Request body must be a JSON object." },
+        { status: 400 }
+      );
+    }
+    const { message, messages, forceFallback } = body as {
+      message?: unknown;
+      messages?: unknown;
+      forceFallback?: unknown;
+    };
 
     const rawInputs: string[] = [];
-    if (typeof body.message === "string" && body.message.trim().length > 0) {
-      rawInputs.push(body.message);
+    if (typeof message === "string" && message.trim().length > 0) {
+      rawInputs.push(message);
     }
-    if (Array.isArray(body.messages)) {
-      for (const m of body.messages) {
+    if (Array.isArray(messages)) {
+      for (const m of messages) {
         if (typeof m === "string" && m.trim().length > 0) {
           rawInputs.push(m);
         }
@@ -57,7 +75,7 @@ export async function POST(request: Request) {
       pendingMessages.map((m) => m.masked_message),
       existingIncidents,
       {
-        forceFallback: body.forceFallback,
+        forceFallback: forceFallback === true,
       }
     );
 

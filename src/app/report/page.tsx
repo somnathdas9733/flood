@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import {
   AlertOctagon,
   ArrowLeft,
@@ -15,30 +15,7 @@ import {
 } from "lucide-react";
 import { TRANSLATIONS, UILanguage } from "@/lib/i18n/translations";
 import { TriageIncident, TriageResponseBody } from "@/lib/triage/types";
-
-type SpeechLocale = "en-IN" | "hi-IN" | "bn-IN";
-
-interface SpeechRecognitionInstance {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((event: SpeechRecognitionResultEvent) => void) | null;
-  onerror: (() => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-interface SpeechRecognitionResultEvent {
-  results: {
-    length: number;
-    [index: number]: {
-      [subIndex: number]: {
-        transcript: string;
-      };
-    };
-  };
-}
+import { useSpeechRecognition } from "@/lib/hooks/useSpeechRecognition";
 
 const QUICK_SITUATIONS = [
   "Trapped in floodwater",
@@ -54,68 +31,15 @@ export default function CitizenReportPage() {
 
   const [message, setMessage] = useState("");
   const [locationHint, setLocationHint] = useState("");
-  const [speechLocale, setSpeechLocale] = useState<SpeechLocale>("en-IN");
-  const [isListening, setIsListening] = useState(false);
-  const [speechSupported, setSpeechSupported] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submittedIncident, setSubmittedIncident] =
     useState<TriageIncident | null>(null);
 
-  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
-
-  useEffect(() => {
-    const win = window as unknown as {
-      SpeechRecognition?: new () => SpeechRecognitionInstance;
-      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
-    };
-    if (!win.SpeechRecognition && !win.webkitSpeechRecognition) {
-      setSpeechSupported(false);
-    }
-    return () => {
-      recognitionRef.current?.stop();
-    };
+  const handleTranscript = useCallback((spoken: string) => {
+    setMessage((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken));
   }, []);
-
-  const toggleVoice = () => {
-    if (isListening) {
-      recognitionRef.current?.stop();
-      setIsListening(false);
-      return;
-    }
-
-    const win = window as unknown as {
-      SpeechRecognition?: new () => SpeechRecognitionInstance;
-      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
-    };
-    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setSpeechSupported(false);
-      return;
-    }
-
-    const recognition = new SpeechRec();
-    recognition.lang = speechLocale;
-    recognition.interimResults = false;
-    recognition.continuous = false;
-
-    recognition.onresult = (event: SpeechRecognitionResultEvent) => {
-      const parts: string[] = [];
-      for (let i = 0; i < event.results.length; i++) {
-        parts.push(event.results[i][0].transcript);
-      }
-      const spoken = parts.join(" ").trim();
-      if (spoken) {
-        setMessage((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken));
-      }
-    };
-    recognition.onerror = () => setIsListening(false);
-    recognition.onend = () => setIsListening(false);
-
-    recognitionRef.current = recognition;
-    setIsListening(true);
-    recognition.start();
-  };
+  const speech = useSpeechRecognition(handleTranscript);
 
   const appendQuickSituation = (phrase: string) => {
     setMessage((prev) => (prev.trim() ? `${prev.trim()}. ${phrase}` : phrase));
@@ -354,9 +278,9 @@ export default function CitizenReportPage() {
                 </label>
                 <select
                   id="citizen-speech-locale"
-                  value={speechLocale}
+                  value={speech.locale}
                   onChange={(e) =>
-                    setSpeechLocale(e.target.value as SpeechLocale)
+                    speech.setLocale(e.target.value as typeof speech.locale)
                   }
                   className="h-9 rounded-md border border-white/[0.08] bg-[#151518] px-2.5 text-sm text-[#f4f4f6] focus:border-blue-500/60 focus:outline-none"
                 >
@@ -367,15 +291,15 @@ export default function CitizenReportPage() {
 
                 <button
                   type="button"
-                  disabled={!speechSupported}
-                  onClick={toggleVoice}
+                  disabled={!speech.isSupported}
+                  onClick={speech.toggle}
                   className={`ml-auto inline-flex h-9 items-center gap-1.5 rounded-md px-3.5 text-sm font-medium transition-colors ${
-                    isListening
+                    speech.isListening
                       ? "bg-red-600 text-white hover:bg-red-500"
                       : "border border-white/[0.08] bg-[#1c1c20] text-[#f4f4f6] hover:bg-[#242429] disabled:opacity-40"
                   }`}
                 >
-                  {isListening ? (
+                  {speech.isListening ? (
                     <>
                       <MicOff className="h-4 w-4" strokeWidth={1.5} />
                       {t.voiceStop}

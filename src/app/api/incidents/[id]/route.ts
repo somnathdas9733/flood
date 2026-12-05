@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { updateIncidentById } from "@/lib/db/store";
-import { TriageIncident } from "@/lib/triage/types";
+import { parseEditableUpdates } from "@/lib/triage/updates";
 
 export async function PATCH(
   request: Request,
@@ -8,14 +8,28 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await request.json()) as Partial<TriageIncident>;
 
-    const updated = await updateIncidentById(id, body);
-    if (!updated) {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
       return NextResponse.json(
-        { error: "Incident not found." },
-        { status: 404 }
+        { error: "Request body must be valid JSON." },
+        { status: 400 }
       );
+    }
+
+    const updates = parseEditableUpdates(body);
+    if (Object.keys(updates).length === 0) {
+      return NextResponse.json(
+        { error: "No valid editable fields provided." },
+        { status: 400 }
+      );
+    }
+
+    const updated = await updateIncidentById(id, updates);
+    if (!updated) {
+      return NextResponse.json({ error: "Incident not found." }, { status: 404 });
     }
 
     return NextResponse.json({ incident: updated }, { status: 200 });
